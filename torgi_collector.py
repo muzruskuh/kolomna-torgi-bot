@@ -901,6 +901,55 @@ def format_diff(diff: Dict[str, List[Dict]]) -> str:
     return "\n".join(lines)
 
 
+def _fmt_price(v) -> str:
+    try:
+        return f"{float(v):,.0f} ₽".replace(",", " ")
+    except (TypeError, ValueError):
+        return "цена н/у"
+
+
+def format_alert(diff: Dict[str, List[Dict]], limit: int = 15) -> str:
+    """Короткое отдельное уведомление: новый лот / изменение цены или статуса."""
+    new = diff.get("new") or []
+    changed = diff.get("changed") or []
+    if not new and not changed:
+        return ""
+    h = _html_escape
+    lines = ["🔔 <b>Торги Коломны — изменения</b>"]
+    if new:
+        lines.append("")
+        lines.append(f"🆕 <b>Новые лоты: {len(new)}</b>")
+        for it in new[:limit]:
+            addr = h((it.get("address") or "")[:110])
+            price = h(_fmt_price(it.get("price")))
+            status = h(it.get("status") or "—")
+            src = h(it.get("source") or "")
+            url = it.get("url") or ""
+            title = f"<a href=\"{h(url)}\">{addr}</a>" if url else addr
+            lines.append(f"• {title}")
+            lines.append(f"   {price} | {status} | {src}")
+        if len(new) > limit:
+            lines.append(f"   …и ещё {len(new) - limit}")
+    if changed:
+        lines.append("")
+        lines.append(f"♻️ <b>Изменения: {len(changed)}</b>")
+        for it in changed[:limit]:
+            addr = h((it.get("address") or "")[:110])
+            parts = []
+            ch = it.get("changed") or {}
+            if "price_current" in ch:
+                old, newp = ch["price_current"]
+                parts.append(f"цена {_fmt_price(old)} → {_fmt_price(newp)}")
+            if "status" in ch:
+                old, newst = ch["status"]
+                parts.append(f"статус {h(old or '—')} → {h(newst or '—')}")
+            lines.append(f"• {addr}")
+            lines.append(f"   {'; '.join(parts)}")
+        if len(changed) > limit:
+            lines.append(f"   …и ещё {len(changed) - limit}")
+    return "\n".join(lines)
+
+
 def _html_escape(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 

@@ -74,14 +74,23 @@ def run_once(cfg: dict) -> dict:
     lots = collect_all(**kwargs)
 
     # state-дифф: что нового и что изменилось с прошлого прогона
+    format_alert = None
     try:
-        from torgi_collector import diff_state, save_state, format_diff, SOURCE_LOG
+        from torgi_collector import diff_state, save_state, format_diff, format_alert
         diff = diff_state(lots)
         save_state(lots)
         log.info("state: new=%d changed=%d", len(diff.get("new", [])), len(diff.get("changed", [])))
     except Exception as e:  # старая версия collector — работаем без диффа
-        diff, format_diff = {"new": [], "changed": []}, None
+        diff, format_diff, format_alert = {"new": [], "changed": []}, None, None
         log.warning("state diff unavailable: %s", e)
+
+    # Короткое отдельное уведомление о новых лотах и изменениях
+    if format_alert is not None and (diff.get("new") or diff.get("changed")):
+        alert = format_alert(diff)
+        if alert:
+            send_message(cfg["telegram_token"], cfg["chat_id"], alert, parse_mode="HTML")
+            log.info("alert sent: new=%d changed=%d",
+                     len(diff.get("new", [])), len(diff.get("changed", [])))
 
     report = format_report(lots)
     if format_diff is not None and (diff.get("new") or diff.get("changed")):

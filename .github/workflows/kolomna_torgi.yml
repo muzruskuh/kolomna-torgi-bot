@@ -1,0 +1,37 @@
+name: Kolomna Torgi Daily
+
+# Запускается по расписанию (в UTC). 08:00 UTC = 11:00 по Москве.
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch: {}   # можно запустить вручную кнопкой "Run workflow"
+
+jobs:
+  collect-send:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install -r requirements.txt || true
+
+      # Вспомогательный шаг: при ручном запуске (workflow_dispatch) показывает
+      # ID последних чатов, куда писал бот. Нужно один раз, чтобы узнать TG_CHAT_ID.
+      - name: Show chat ids (manual run, to get group id)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+        run: |
+          python get_chat_id.py --token "$TG_TOKEN" || true
+
+      - name: Run collector and send report
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: python runner.py --config config.json

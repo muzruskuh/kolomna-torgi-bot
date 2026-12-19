@@ -61,6 +61,7 @@ def run_once(cfg: dict) -> dict:
         use_tenderguru=src.get("tenderguru", True),
         use_tbankrot=src.get("tbankrot", True),
         use_lotscan=src.get("lotscan", True),
+        use_cdtrf=src.get("cdtrf", True),
         active_only=cfg.get("active_only", True),
     )
     # Совместимость: если в репозитории старая версия torgi_collector.py,
@@ -71,12 +72,32 @@ def run_once(cfg: dict) -> dict:
     except (TypeError, ValueError):
         pass
     lots = collect_all(**kwargs)
+
+    # state-дифф: что нового и что изменилось с прошлого прогона
+    try:
+        from torgi_collector import diff_state, save_state, format_diff, SOURCE_LOG
+        diff = diff_state(lots)
+        save_state(lots)
+        log.info("state: new=%d changed=%d", len(diff.get("new", [])), len(diff.get("changed", [])))
+    except Exception as e:  # старая версия collector — работаем без диффа
+        diff, format_diff = {"new": [], "changed": []}, None
+        log.warning("state diff unavailable: %s", e)
+
     report = format_report(lots)
-    # Разбивка на части с HTML-экранированием обрабатывается в send_message
+    if format_diff is not None and (diff.get("new") or diff.get("changed")):
+        report += "\n" + format_diff(diff)
+    try:
+        from torgi_collector import SOURCE_LOG
+        if SOURCE_LOG:
+            log.info("sources: %s", "; ".join(
+                f"{s['source']}={'ok' if s['ok'] else 'fail'}:{s['count']}" for s in SOURCE_LOG))
+    except Exception:
+        pass
     send_message(cfg["telegram_token"], cfg["chat_id"], report, parse_mode="HTML")
     path = save_report(lots, cfg.get("report_dir", "report"))
     log.info("sent %d lots, report saved %s", len(lots), path)
-    return {"count": len(lots), "path": path}
+    return {"count": len(lots), "path": path, "new": len(diff.get("new", [])),
+            "changed": len(diff.get("changed", []))}
 
 
 def main() -> int:

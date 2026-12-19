@@ -180,6 +180,17 @@ def collect_torgi(max_pages: int = 25, size_per_page: int = 10, search_text: str
             if not _is_kolomna(address):
                 continue
             price = lot.get("priceMin") or lot.get("priceMinExact")
+            # площадь из характеристик карточки
+            area = None
+            for ch in (lot.get("characteristics") or []):
+                if "площад" in (ch.get("name") or "").lower():
+                    try:
+                        area = float(str(ch.get("characteristicValue")).replace(",", "."))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            if area is None:
+                area = _extract_area(lot.get("lotName"), lot.get("lotDescription"))
             results.append({
                 "id": lid,
                 "source": "torgi.gov.ru",
@@ -188,6 +199,12 @@ def collect_torgi(max_pages: int = 25, size_per_page: int = 10, search_text: str
                 "title": lot.get("lotName"),
                 "address": address,
                 "price": _to_num(price),
+                "start_price": _to_num(price),
+                "price_current": _to_num(price),
+                "kadastr": _extract_kadastr(lot.get("lotName"), lot.get("lotDescription"), address),
+                "area": area,
+                "status_raw": lot.get("lotStatus"),
+                "city": "Коломна",
                 "bidd_start": lot.get("biddStartTime"),
                 "bidd_end": lot.get("biddEndTime"),
                 "category": (lot.get("category") or {}).get("name"),
@@ -228,8 +245,73 @@ def _is_future_date(value: Optional[str], fmt: Optional[str] = None) -> bool:
     # нормализуем к naive UTC для сравнения
     if d.tzinfo is not None:
         d = d.replace(tzinfo=None) - dt.timedelta(hours=3)  # MSK->UTC приблизительно
-    now = dt.datetime.utcnow()
+    now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
     return d > now
+
+
+# ---------------------------------------------------------------------------
+# Нормализация: кадастровый номер, площадь, статус
+# ---------------------------------------------------------------------------
+_KAD_RE = re.compile(r"\b(\d{2}:\d{2}:\d{6,7}:\d{1,6})\b")
+
+
+def _extract_kadastr(*texts: Optional[str]) -> Optional[str]:
+    """Ищет кадастровый номер вида 50:57:0030601:1000 в переданных текстах."""
+    for t in texts:
+        if not t:
+            continue
+        m = _KAD_RE.search(str(t))
+        if m:
+            return m.group(1)
+    return None
+
+
+_AREA_RE = re.compile(r"(?:площад\w*|площадь|пл\.?|общ\.?\s*пл\.?)\s*[:\-]?\s*(\d+[\.,]\d+|\d+)\s*(?:кв\.?\s*м|м²|м2)", re.IGNORECASE)
+
+
+def _extract_area(*texts: Optional[str]) -> Optional[float]:
+    """Площадь из текста: «39,2 кв.м», «площадью 45,3 кв.м», «S: 37.3»."""
+    for t in texts:
+        if not t:
+            continue
+        m = _AREA_RE.search(str(t))
+        if m:
+            try:
+                return float(m.group(1).replace(",", "."))
+            except ValueError:
+                pass
+        # отдельный вариант «41.7 м²» / «41,7 кв.м» без слова площадь
+        m2 = re.search(r"(\d+[\.,]\d+)\s*(?:кв\.?\s*м|м²|м2)", str(t))
+        if m2:
+            try:
+                return float(m2.group(1).replace(",", "."))
+            except ValueError:
+                pass
+    return None
+
+
+# Статусы → человекочитаемый вид
+_STATUS_MAP = {
+    "SUCCEED": "продан",
+    "FAILED": "торги не состоялись",
+    "CANCELED": "отменены",
+    "CANCELLED": "отменены",
+    "ACTIVE": "идут торги",
+    "BIDDING": "идут торги",
+    "ANNOUNCED": "объявлены",
+    "PUBLISHED": "опубликованы",
+    "APPLICATIONS_SUBMISSION": "идут торги",
+    "ACTIVE_BIDDING": "идут торги",
+    "SOLD": "продан",
+}
+
+
+def _norm_status(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    return _STATUS_MAP.get(s.upper(), s)
+
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +409,12 @@ def collect_tenderguru(keywords: List[str] = None) -> List[Dict]:
                 "title": name,
                 "address": _extract_address(name, region) or (name if _COL_RE.search(name) else region),
                 "price": _to_num(it.get("Price") or it.get("price")),
+                "start_price": _to_num(it.get("Price") or it.get("price")),
+                "price_current": _to_num(it.get("Price") or it.get("price")),
+                "kadastr": _extract_kadastr(name),
+                "area": _extract_area(name),
+                "status_raw": it.get("Status") or it.get("status"),
+                "city": "Коломна",
                 "bidd_start": it.get("Date"),
                 "bidd_end": it.get("EndTime"),
                 "category": it.get("Category") or "Реализация имущества",
@@ -425,6 +513,12 @@ def collect_tbankrot(queries: List[str] = None) -> List[Dict]:
                 "title": title or addr,
                 "address": addr,
                 "price": _to_num(price_m.group(1)) if price_m else None,
+                "start_price": _to_num(price_m.group(1)) if price_m else None,
+                "price_current": _to_num(price_m.group(1)) if price_m else None,
+                "kadastr": _extract_kadastr(title, desc, txt[:4000]),
+                "area": _extract_area(title, desc),
+                "status_raw": None,
+                "city": "Коломна",
                 "bidd_start": None,
                 "bidd_end": (end_m.group(1) if end_m else None),
                 "category": "Банкротство / арестованное имущество",
@@ -507,6 +601,10 @@ def collect_lotscan(keyword: str = "Коломна",
             price = it.get("starting_price") or it.get("current_price")
             if price in ("__auth_required", ""):
                 price = None
+            cur_price = it.get("current_price")
+            if cur_price in ("__auth_required", ""):
+                cur_price = None
+            city = it.get("city") or ""
             results.append({
                 "id": "ls_" + str(lid),
                 "source": "LotScan",
@@ -515,6 +613,12 @@ def collect_lotscan(keyword: str = "Коломна",
                 "title": title or addr,
                 "address": addr or desc[:180],
                 "price": _to_num(price),
+                "start_price": _to_num(price),
+                "price_current": _to_num(cur_price) if cur_price is not None else _to_num(price),
+                "kadastr": kad or _extract_kadastr(title, desc, addr),
+                "area": _to_num(it.get("area")) if it.get("area") not in (None, "__auth_required") else _extract_area(title, desc),
+                "status_raw": it.get("status"),
+                "city": city or "Коломна",
                 "bidd_start": it.get("auction_start_date") if it.get("auction_start_date") != "__auth_required" else None,
                 "bidd_end": it.get("application_deadline") if it.get("application_deadline") != "__auth_required" else None,
                 "category": "Банкротство / арестованное имущество",
@@ -528,55 +632,273 @@ def collect_lotscan(keyword: str = "Коломна",
 
 
 # ---------------------------------------------------------------------------
-# Сборка и сортировка
+# Источник 5: ЦДТ (torgi.cdtrf.ru) — GET-парсинг карточек лотов
+# Листинг: https://torgi.cdtrf.ru/?Declare=true&RecieveReq=true&RegionIds=50
+# (в HTML 20 ссылок /trades/<id>; пагинация клиентская, поэтому берём что дают).
 # ---------------------------------------------------------------------------
+CDTRF_BASE = "https://torgi.cdtrf.ru"
+CDTRF_LIST = CDTRF_BASE + "/?Declare=true&RecieveReq=true&RegionIds=50"
+CDTRF_MAX_CARDS = 30
+
+
+def _cdtrf_card(tid: str) -> Optional[Dict]:
+    """Парсит карточку торгов ЦДТ. При смене вёрстки пишет parse_fail и возвращает None."""
+    url = f"{CDTRF_BASE}/trades/{tid}"
+    try:
+        html = HTTP_GET(url, timeout=45)
+    except Exception as e:
+        print(f"[cdtrf] card {tid} error: {e}", file=sys.stderr)
+        return None
+    title_m = re.search(r"<title>(.*?)</title>", html, re.S)
+    title = _html.unescape(title_m.group(1)).strip() if title_m else ""
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", _html.unescape(text))
+    # только Коломна и только жильё (квартиры/жилые дома)
+    if not _is_kolomna(title + " " + text[:3000]):
+        return None
+    if not _is_residential_lot(title) and not _RES_RE.search(text[:3000]):
+        return None
+    if _NON_RESID_RE.search(title):
+        return None
+    price = re.search(r"Начальная цена\s*([\d\s]{3,15}(?:,\d{2})?)\s*₽", text)
+    dates = re.search(r"Период приема заявок:\s*с\s*([\d.]+ [\d:]+)\s*по\s*([\d.]+ [\d:]+)", text)
+    trade_dt = re.search(r"Дата и время торгов:\s*([\d.]+ [\d:]+)", text)
+    winner = re.search(r"Победитель:\s*([А-ЯЁа-яё\s-]{3,60}?)\s", text)
+    status = "продан" if winner else ("торги назначены" if trade_dt else "")
+    if not price and not dates and not trade_dt:
+        print(f"[cdtrf] parse_fail {tid}: верстка изменилась", file=sys.stderr)
+        return None
+    addr = _extract_address(title, "") or ""
+    if not addr:
+        m_addr = re.search(r"((?:Московская|обл)[^—]{5,120})", title)
+        addr = m_addr.group(1).strip() if m_addr else title
+    area = _extract_area(title, text[:2000])
+    return {
+        "id": "cdt_" + tid,
+        "source": "ЦДТ",
+        "lot_number": tid,
+        "notice_number": tid,
+        "title": title,
+        "address": addr,
+        "price": _to_num(price.group(1)) if price else None,
+        "start_price": _to_num(price.group(1)) if price else None,
+        "price_current": _to_num(price.group(1)) if price else None,
+        "kadastr": _extract_kadastr(title, text[:3000]),
+        "area": area,
+        "status_raw": status,
+        "city": "Коломна",
+        "bidd_start": dates.group(1) if dates else None,
+        "bidd_end": dates.group(2) if dates else None,
+        "trade_date": trade_dt.group(1) if trade_dt else None,
+        "category": "Банкротство / арестованное имущество",
+        "url": f"{CDTRF_BASE}/trades/{tid}",
+    }
+
+
+def collect_cdtrf(max_cards: int = CDTRF_MAX_CARDS) -> List[Dict]:
+    """Собирает лоты Коломны из листинга ЦДТ (Московская область)."""
+    html = HTTP_GET(CDTRF_LIST, timeout=45)
+    ids = []
+    for m in re.finditer(r"/trades/(\d+)", html):
+        tid = m.group(1)
+        if tid not in ids:
+            ids.append(tid)
+    results = []
+    for tid in ids[:max_cards]:
+        rec = _cdtrf_card(tid)
+        if rec:
+            results.append(rec)
+    print(f"[cdtrf] listed {len(ids)}, parsed {len(ids[:max_cards])}, kolomna kept {len(results)}",
+          file=sys.stderr)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Сборка, нормализация и дедупликация
+# ---------------------------------------------------------------------------
+SOURCE_LOG: List[Dict] = []   # собирается за один прогон: что ответило и сколько дало
+
+
+def _log_source(name: str, ok: bool, count: int, note: str = "", code: int = None) -> None:
+    entry = {"source": name, "ok": ok, "count": count, "http": code, "note": note}
+    SOURCE_LOG.append(entry)
+    print(f"[log] {name}: {'ok' if ok else 'fail'} http={code} count={count} {note}",
+          file=sys.stderr)
+
+
+def _norm_record(l: Dict) -> Dict:
+    """Приводит запись к единой структуре."""
+    title = l.get("title") or ""
+    address = l.get("address") or ""
+    kad = l.get("kadastr") or _extract_kadastr(title, address)
+    price = l.get("price")
+    cur = l.get("price_current")
+    return {
+        "id": l.get("id"),
+        "source": l.get("source"),
+        "url": l.get("url") or "",
+        "kadastr": kad,
+        "address": address,
+        "area": l.get("area"),
+        "price": price,
+        "price_current": cur if cur is not None else price,
+        "start_price": l.get("start_price") if l.get("start_price") is not None else price,
+        "status": _norm_status(l.get("status_raw")),
+        "status_raw": l.get("status_raw"),
+        "dates": {"start": l.get("bidd_start"), "end": l.get("bidd_end")},
+        "bidd_start": l.get("bidd_start"),
+        "bidd_end": l.get("bidd_end"),
+        "city": l.get("city") or "",
+        "title": title,
+        "category": l.get("category"),
+        "lot_number": l.get("lot_number"),
+        "notice_number": l.get("notice_number"),
+    }
+
+
+def _dedup(lots: List[Dict]) -> List[Dict]:
+    """Дедуп по кадастровому номеру: оставляем запись с большим числом
+    заполненных полей, остальным источникам пишем also_in."""
+    by_key: Dict[str, List[Dict]] = {}
+    singles: List[Dict] = []
+    for l in lots:
+        k = l.get("kadastr")
+        if k:
+            by_key.setdefault(k, []).append(l)
+        else:
+            singles.append(l)
+
+    def filled(l: Dict) -> int:
+        return sum(1 for v in l.values() if v not in (None, "", [], {}))
+
+    out: List[Dict] = []
+    for k, group in by_key.items():
+        group.sort(key=filled, reverse=True)
+        main = dict(group[0])
+        if len(group) > 1:
+            main["also_in"] = sorted({g["source"] for g in group[1:]})
+        out.append(main)
+    out.extend(singles)
+    return out
+
+
 def collect_all(use_torgi: bool = True, use_tenderguru: bool = True,
                 use_tbankrot: bool = True, use_lotscan: bool = True,
-                active_only: bool = True) -> List[Dict]:
-    """Собирает лоты из всех источников. active_only=True исключает лоты,
-    приём заявок по которым уже завершился."""
-    lots: List[Dict] = []
-    if use_lotscan:
-        lots.extend(collect_lotscan())
-    if use_torgi:
-        lots.extend(collect_torgi())
-    if use_tenderguru:
-        lots.extend(collect_tenderguru())
-    if use_tbankrot:
-        lots.extend(collect_tbankrot())
-    # дедупликация по id
+                use_cdtrf: bool = True, active_only: bool = True) -> List[Dict]:
+    """Собирает лоты из всех источников, нормализует и дедуплицирует.
+
+    Каждый источник изолирован: падение одного не ломает остальные.
+    active_only=True исключает лоты с прошедшим сроком приёма заявок.
+    """
+    SOURCE_LOG.clear()
+    raw: List[Dict] = []
+    runners = [
+        ("LotScan", use_lotscan, collect_lotscan),
+        ("torgi.gov.ru", use_torgi, collect_torgi),
+        ("TenderGuru", use_tenderguru, collect_tenderguru),
+        ("tbankrot.ru", use_tbankrot, collect_tbankrot),
+        ("ЦДТ", use_cdtrf, collect_cdtrf),
+    ]
+    for name, enabled, fn in runners:
+        if not enabled:
+            continue
+        try:
+            got = fn() or []
+            raw.extend(got)
+            _log_source(name, True, len(got))
+        except Exception as e:
+            code = getattr(getattr(e, "code", None), "__int__", lambda: None)()
+            _log_source(name, False, 0, repr(e)[:120], code=code)
+
+    lots = [_norm_record(l) for l in raw]
+
+    # дедупликация по id (внутри источника)
     uniq: Dict[str, Dict] = {}
     for l in lots:
         key = str(l.get("id") or l.get("lot_number"))
         if key not in uniq:
             uniq[key] = l
-    # межъисточниковая дедупликация: один и тот же лот может прийти из
-    # tbankrot и LotScan. Сравниваем по цене + хвосту адреса (улица/дом/квартира).
-    def _addr_key(l: Dict) -> Optional[tuple]:
-        price = l.get("price")
-        if not price:
-            return None
-        addr = (l.get("address") or "").lower()
-        m = re.search(r"(?:ул\.?|улица|ш\.?|шоссе|пер\.?|переулок|проезд|б-р|бульвар|наб\.?)\s*([а-яё0-9\-]+)", addr)
-        street = m.group(1) if m else ""
-        h = re.search(r"д\.?\s*(\d+[а-я]?)", addr)
-        house = h.group(1) if h else ""
-        # у части источников номер дома может обрезаться — тогда ключ по улице
-        return (round(price), street or house)
-    out = []
-    seen_addr = set()
-    for l in uniq.values():
-        ak = _addr_key(l)
-        if ak and ak in seen_addr:
-            continue
-        if ak:
-            seen_addr.add(ak)
-        out.append(l)
+    lots = list(uniq.values())
+
+    # дедупликация по кадастровому номеру между источниками
+    lots = _dedup(lots)
+
     if active_only:
-        out = [l for l in out if _is_future_date(l.get("bidd_end"))]
-    # сортировка по цене (без цены - в конец), от дешевле к дороже
-    out.sort(key=lambda l: (l.get("price") is None, l.get("price") or 0))
-    return out
+        lots = [l for l in lots if _is_future_date(l.get("bidd_end"))]
+    lots.sort(key=lambda l: (l.get("price") is None, l.get("price") or 0))
+    return lots
+
+
+# ---------------------------------------------------------------------------
+# State-дифф (state.json)
+# ---------------------------------------------------------------------------
+STATE_FILE = "state.json"
+
+
+def load_state(path: str = STATE_FILE) -> Dict:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state(lots: List[Dict], path: str = STATE_FILE) -> None:
+    snap = {}
+    for l in lots:
+        key = l.get("kadastr") or l.get("id") or l.get("url")
+        if not key:
+            continue
+        snap[key] = {
+            "price_current": l.get("price_current"),
+            "status": l.get("status"),
+            "url": l.get("url"),
+            "address": l.get("address"),
+        }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"ts": dt.datetime.now().isoformat(timespec="seconds"),
+                   "lots": snap}, f, ensure_ascii=False, indent=1)
+
+
+def diff_state(lots: List[Dict], path: str = STATE_FILE) -> Dict[str, List[Dict]]:
+    """Возвращает {'new': [...], 'changed': [...]} относительно прошлого прогона."""
+    prev = (load_state(path) or {}).get("lots") or {}
+    new, changed = [], []
+    for l in lots:
+        key = l.get("kadastr") or l.get("id") or l.get("url")
+        if not key:
+            continue
+        old = prev.get(key)
+        item = {"key": key, "address": l.get("address"), "price": l.get("price_current"),
+                "status": l.get("status"), "url": l.get("url"),
+                "source": l.get("source")}
+        if old is None:
+            new.append(item)
+        else:
+            ch = {}
+            if old.get("price_current") != l.get("price_current"):
+                ch["price_current"] = [old.get("price_current"), l.get("price_current")]
+            if old.get("status") != l.get("status"):
+                ch["status"] = [old.get("status"), l.get("status")]
+            if ch:
+                item["changed"] = ch
+                changed.append(item)
+    return {"new": new, "changed": changed}
+
+
+def format_diff(diff: Dict[str, List[Dict]]) -> str:
+    lines = []
+    if diff.get("new"):
+        lines.append(f"<b>NEW</b> ({len(diff['new'])}):")
+        for it in diff["new"]:
+            lines.append(f"  • {it['address']} | {it['price']} | {it['status'] or '—'}")
+    if diff.get("changed"):
+        lines.append(f"<b>CHANGED</b> ({len(diff['changed'])}):")
+        for it in diff["changed"]:
+            lines.append(f"  • {it['address']}: {it['changed']}")
+    return "\n".join(lines)
 
 
 def _html_escape(s: str) -> str:
@@ -649,6 +971,7 @@ def main() -> int:
     ap.add_argument("--no-tenderguru", action="store_true", help="не собирать TenderGuru")
     ap.add_argument("--no-tbankrot", action="store_true", help="не собирать tbankrot.ru")
     ap.add_argument("--no-lotscan", action="store_true", help="не собирать lotscan.ru")
+    ap.add_argument("--no-cdtrf", action="store_true", help="не собирать torgi.cdtrf.ru")
     ap.add_argument("--out", default="report", help="папка для JSON-отчёта")
     ap.add_argument("--json", action="store_true", help="вывести только JSON")
     args = ap.parse_args()
@@ -656,7 +979,8 @@ def main() -> int:
     lots = collect_all(use_torgi=not args.no_torgi,
                        use_tenderguru=not args.no_tenderguru,
                        use_tbankrot=not args.no_tbankrot,
-                       use_lotscan=not args.no_lotscan)
+                       use_lotscan=not args.no_lotscan,
+                       use_cdtrf=not args.no_cdtrf)
     if args.json:
         print(json.dumps({"count": len(lots), "lots": lots}, ensure_ascii=False, indent=2))
         return 0

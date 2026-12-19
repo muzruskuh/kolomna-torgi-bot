@@ -5,7 +5,8 @@
     "torgi": true,
     "tenderguru": true,
     "tbankrot": true,
-    "lotscan": true
+    "lotscan": true,
+    "cdtrf": true
   },
   "active_only": true,
   "report_dir": "report"

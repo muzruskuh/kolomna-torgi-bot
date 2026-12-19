@@ -19,6 +19,7 @@ config.json:
 
 import argparse
 import datetime as dt
+import inspect
 import json
 import logging
 import os
@@ -55,13 +56,21 @@ def load_config(path: str) -> dict:
 
 def run_once(cfg: dict) -> dict:
     src = cfg.get("sources", {})
-    lots = collect_all(
+    kwargs = dict(
         use_torgi=src.get("torgi", True),
         use_tenderguru=src.get("tenderguru", True),
         use_tbankrot=src.get("tbankrot", True),
         use_lotscan=src.get("lotscan", True),
         active_only=cfg.get("active_only", True),
     )
+    # Совместимость: если в репозитории старая версия torgi_collector.py,
+    # она не знает часть флагов — передаём только известные параметры.
+    try:
+        known = inspect.signature(collect_all).parameters
+        kwargs = {k: v for k, v in kwargs.items() if k in known}
+    except (TypeError, ValueError):
+        pass
+    lots = collect_all(**kwargs)
     report = format_report(lots)
     # Разбивка на части с HTML-экранированием обрабатывается в send_message
     send_message(cfg["telegram_token"], cfg["chat_id"], report, parse_mode="HTML")

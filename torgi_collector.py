@@ -21,6 +21,7 @@ import os
 import re
 import ssl
 import sys
+import time
 import html as _html
 import urllib.parse
 import urllib.request
@@ -40,9 +41,9 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Mozilla-MultiTool
 
 # Ключевые слова: допустимые ЖИЛЫЕ объекты (квартиры и жилые дома)
 _RESIDENTIAL_PATTERNS = [
-    r"квартир", r"жилой дом", r"жилое помещение", r"жилой дом\b",
-    r"жил(?:ая|ое|ого|ом|ых)?\s*(?:площадь|помещен|дом\b)", r"комнат\b",
-    r"таунхаус", r"квартирный", r"жилой\s+дом",
+    r"квартир", r"жилой дом", r"жилое помещение",
+    r"жил(?:ая|ое|ого|ом|ых)?\s*(?:площадь|помещен|дом\b)", r"комнат",
+    r"таунхаус", r"квартирный", r"жилой\s+дом", r"жилая\s+недвижимость",
 ]
 _RES_RE = re.compile("|".join(_RESIDENTIAL_PATTERNS), re.IGNORECASE)
 
@@ -275,14 +276,35 @@ def collect_tenderguru(keywords: List[str] = None) -> List[Dict]:
     ]
     results: List[Dict] = []
     seen: set = set()
+    consecutive_429 = 0
     for kw in keywords:
         params = {"dtype": "json", "kwords": kw}
         url = TENDERGURU_EXPORT + "?" + urllib.parse.urlencode(params)
-        try:
-            data = http_get_json(url)
-        except Exception as e:
-            print(f"[tenderguru] kw '{kw}' error: {e}", file=sys.stderr)
+        data = None
+        last_429 = False
+        for attempt in range(4):
+            try:
+                data = http_get_json(url)
+                last_429 = False
+                break
+            except Exception as e:
+                msg = str(e)
+                is_429 = "429" in msg
+                last_429 = is_429
+                print(f"[tenderguru] kw '{kw}' attempt {attempt+1} error: {msg}", file=sys.stderr)
+                if is_429 and attempt < 3:
+                    time.sleep(5 * (attempt + 1))  # 5, 10, 15 сек
+                    continue
+                break
+        if data is None:
+            if last_429:
+                consecutive_429 += 1
+                if consecutive_429 >= 2:
+                    print("[tenderguru] похоже на rate-limit (429), останавливаем опрос", file=sys.stderr)
+                    break
             continue
+        consecutive_429 = 0
+        time.sleep(1.0)  # пауза между запросами, чтобы не получить 429
         for it in (data or []):
             num = it.get("Number")
             key = str(num)
@@ -413,17 +435,109 @@ def collect_tbankrot(queries: List[str] = None) -> List[Dict]:
 
 
 # ---------------------------------------------------------------------------
+# Источник 4: LotScan (lotscan.ru) — открытый JSON API (POST /lot/getByFilter)
+# Агрегирует ЕФРСБ, ГИС Торги и площадки; отдаёт адрес, цену, к/н, номер лота.
+# ---------------------------------------------------------------------------
+LOTSCAN_API = "https://api.lotscan.ru/lot/getByFilter"
+LOTSCAN_LOT_URL = "https://lotscan.ru/lot/{id}"
+
+
+def _lotscan_post(body: dict) -> dict:
+    hd = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://lotscan.ru",
+        "Referer": "https://lotscan.ru/",
+    }
+    req = urllib.request.Request(
+        LOTSCAN_API, data=json.dumps(body).encode("utf-8"), headers=hd, method="POST")
+    with urllib.request.urlopen(req, timeout=30, context=CTX) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def collect_lotscan(keyword: str = "Коломна",
+                    statuses: List[str] = None) -> List[Dict]:
+    """Собирает активные жилые лоты Коломны из LotScan."""
+    if statuses is None:
+        statuses = ["active", "bidding", "announced"]
+    results: List[Dict] = []
+    seen: set = set()
+    offset = 0
+    page_size = 50
+    while True:
+        try:
+            d = _lotscan_post({
+                "keyword": keyword, "statuses": statuses,
+                "limit": page_size, "offset": offset,
+            })
+        except Exception as e:
+            print(f"[lotscan] error: {e}", file=sys.stderr)
+            break
+        payload = (d or {}).get("data") or {}
+        items = payload.get("data") or []
+        total = payload.get("total") or 0
+        for it in items:
+            lid = it.get("id")
+            if not lid or lid in seen:
+                continue
+            seen.add(lid)
+            title = it.get("title") or ""
+            desc = it.get("description") or ""
+            addr = it.get("address") or ""
+            kad = it.get("cadastral_number") or ""
+            text = " ".join([title, desc, addr, kad])
+            # только жильё (квартиры/дома), только Коломна.
+            # На LotScan поле property_type ненадёжно (землю помечают как apartments),
+            # поэтому решаем по тексту: в названии/описании должно быть упоминание
+            # квартиры/жилого помещения/жилого дома/комнаты и НЕ быть земли/гаража.
+            headline = title + " " + desc[:300]
+            # не жильё по названию — сразу мимо (участок/гараж/нежилое)
+            if _NON_RESID_RE.search(title):
+                continue
+            if _NON_SALE_RE.search(headline):
+                continue
+            is_res = bool(_RES_RE.search(title) or _RES_RE.search(desc[:300]))
+            if not is_res and it.get("category") == "residential" and "кв." in addr:
+                is_res = True  # название без слова "квартира", но адрес с кв. N
+            if not is_res:
+                continue
+            if not (_is_kolomna(addr) or _is_kolomna(desc) or _is_kolomna(kad)):
+                continue
+            price = it.get("starting_price") or it.get("current_price")
+            if price in ("__auth_required", ""):
+                price = None
+            results.append({
+                "id": "ls_" + str(lid),
+                "source": "LotScan",
+                "lot_number": it.get("lot_number"),
+                "notice_number": it.get("trade_number") or it.get("lot_number"),
+                "title": title or addr,
+                "address": addr or desc[:180],
+                "price": _to_num(price),
+                "bidd_start": it.get("auction_start_date") if it.get("auction_start_date") != "__auth_required" else None,
+                "bidd_end": it.get("application_deadline") if it.get("application_deadline") != "__auth_required" else None,
+                "category": "Банкротство / арестованное имущество",
+                "url": LOTSCAN_LOT_URL.format(id=lid),
+            })
+        print(f"[lotscan] offset {offset}: got {len(items)} of {total}, kept {len(results)}")
+        offset += page_size
+        if offset >= total or not items:
+            break
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Сборка и сортировка
 # ---------------------------------------------------------------------------
-def collect_all(use_torgi: bool = True, use_tenderguru: bool = False,
-                use_tbankrot: bool = True, active_only: bool = True) -> List[Dict]:
+def collect_all(use_torgi: bool = True, use_tenderguru: bool = True,
+                use_tbankrot: bool = True, use_lotscan: bool = True,
+                active_only: bool = True) -> List[Dict]:
     """Собирает лоты из всех источников. active_only=True исключает лоты,
-    приём заявок по которым уже завершился.
-
-    По умолчанию: tbankrot (стабильный, ищем по кадастровым кодам) + torgi.
-    TenderGuru выключен по умолчанию: бесплатный API быстро отдаёт HTTP 429 и
-    нестабилен для ежедневной рассылки. Включается вручную при необходимости."""
+    приём заявок по которым уже завершился."""
     lots: List[Dict] = []
+    if use_lotscan:
+        lots.extend(collect_lotscan())
     if use_torgi:
         lots.extend(collect_torgi())
     if use_tenderguru:
@@ -436,7 +550,28 @@ def collect_all(use_torgi: bool = True, use_tenderguru: bool = False,
         key = str(l.get("id") or l.get("lot_number"))
         if key not in uniq:
             uniq[key] = l
-    out = list(uniq.values())
+    # межъисточниковая дедупликация: один и тот же лот может прийти из
+    # tbankrot и LotScan. Сравниваем по цене + хвосту адреса (улица/дом/квартира).
+    def _addr_key(l: Dict) -> Optional[tuple]:
+        price = l.get("price")
+        if not price:
+            return None
+        addr = (l.get("address") or "").lower()
+        m = re.search(r"(?:ул\.?|улица|ш\.?|шоссе|пер\.?|переулок|проезд|б-р|бульвар|наб\.?)\s*([а-яё0-9\-]+)", addr)
+        street = m.group(1) if m else ""
+        h = re.search(r"д\.?\s*(\d+[а-я]?)", addr)
+        house = h.group(1) if h else ""
+        # у части источников номер дома может обрезаться — тогда ключ по улице
+        return (round(price), street or house)
+    out = []
+    seen_addr = set()
+    for l in uniq.values():
+        ak = _addr_key(l)
+        if ak and ak in seen_addr:
+            continue
+        if ak:
+            seen_addr.add(ak)
+        out.append(l)
     if active_only:
         out = [l for l in out if _is_future_date(l.get("bidd_end"))]
     # сортировка по цене (без цены - в конец), от дешевле к дороже
@@ -512,11 +647,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Сбор лотов жилья по Коломне")
     ap.add_argument("--no-torgi", action="store_true", help="не собирать torgi.gov.ru")
     ap.add_argument("--no-tenderguru", action="store_true", help="не собирать TenderGuru")
+    ap.add_argument("--no-tbankrot", action="store_true", help="не собирать tbankrot.ru")
+    ap.add_argument("--no-lotscan", action="store_true", help="не собирать lotscan.ru")
     ap.add_argument("--out", default="report", help="папка для JSON-отчёта")
     ap.add_argument("--json", action="store_true", help="вывести только JSON")
     args = ap.parse_args()
 
-    lots = collect_all(use_torgi=not args.no_torgi, use_tenderguru=not args.no_tenderguru)
+    lots = collect_all(use_torgi=not args.no_torgi,
+                       use_tenderguru=not args.no_tenderguru,
+                       use_tbankrot=not args.no_tbankrot,
+                       use_lotscan=not args.no_lotscan)
     if args.json:
         print(json.dumps({"count": len(lots), "lots": lots}, ensure_ascii=False, indent=2))
         return 0

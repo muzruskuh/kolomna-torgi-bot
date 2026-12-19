@@ -57,8 +57,9 @@ def run_once(cfg: dict) -> dict:
     src = cfg.get("sources", {})
     lots = collect_all(
         use_torgi=src.get("torgi", True),
-        use_tenderguru=src.get("tenderguru", False),
+        use_tenderguru=src.get("tenderguru", True),
         use_tbankrot=src.get("tbankrot", True),
+        use_lotscan=src.get("lotscan", True),
         active_only=cfg.get("active_only", True),
     )
     report = format_report(lots)

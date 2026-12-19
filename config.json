@@ -3,8 +3,9 @@
   "chat_id": "-5529262937",
   "sources": {
     "torgi": true,
-    "tenderguru": false,
-    "tbankrot": true
+    "tenderguru": true,
+    "tbankrot": true,
+    "lotscan": true
   },
   "active_only": true,
   "report_dir": "report"

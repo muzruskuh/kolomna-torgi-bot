@@ -21,6 +21,7 @@ import os
 import re
 import ssl
 import sys
+import html as _html
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
@@ -37,26 +38,40 @@ CTX.verify_mode = ssl.CERT_NONE
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Mozilla-MultiTool/1.0",
       "Accept": "application/json"}
 
-# Ключевые слова для определения "жилого" лота по названию/описанию
+# Ключевые слова: допустимые ЖИЛЫЕ объекты (квартиры и жилые дома)
 _RESIDENTIAL_PATTERNS = [
-    r"квартир", r"жил(о|ое|ого|ом|ых|ая)?\s*(помещен|дома|дом\b)", r"жилой дом",
-    r"жилое помещение", r"\bдом\b", r"комнат", r"таунхаус", r"квартирный",
+    r"квартир", r"жилой дом", r"жилое помещение", r"жилой дом\b",
+    r"жил(?:ая|ое|ого|ом|ых)?\s*(?:площадь|помещен|дом\b)", r"комнат\b",
+    r"таунхаус", r"квартирный", r"жилой\s+дом",
 ]
 _RES_RE = re.compile("|".join(_RESIDENTIAL_PATTERNS), re.IGNORECASE)
+
+# Явно исключаем НЕ-жильё: земля, гаражи, нежилое, коммерция
+_NON_RESIDENTIAL_PATTERNS = [
+    r"земел", r"гараж", r"гаражный", r"участок", r"ЗУ\b", r"нежил",
+    r"помещение\s+свободного", r"киоск", r"павильон", r"нестационар",
+    r"машино-место", r"стоянк", r"офис", r"торгов(ый|ая|ое)?\s+(объект|площад|центр)",
+    r"производств", r"склад", r"здание\s+нежилое", r"коммерч", r"столовая",
+    r"пирс", r"здание\s+котельн", r"магазин", r"гостиниц", r"бань",
+]
+_NON_RESID_RE = re.compile("|".join(_NON_RESIDENTIAL_PATTERNS), re.IGNORECASE)
 
 # Исключаем лоты, которые выглядят как жильё, но не являются покупкой недвижимости
 # (управление МКД, аренда нежилого и т.п.)
 _NON_SALE_PATTERNS = [
     r"договор.*управлени", r"право заключения договоров управления",
-    r"аренда нежилого", r"нежилое помещение", r"нежилого ", r"нежилое",
-    r"обслуживани",
+    r"аренда", r"обслуживани", r"право размещения", r"намерение участ",
 ]
 _NON_SALE_RE = re.compile("|".join(_NON_SALE_PATTERNS), re.IGNORECASE)
 
 
 def _is_residential_lot(text: str) -> bool:
-    """True, если лот - это именно продажа жилого объекта (не управление/обслуживание)."""
+    """True, если лот - это именно продажа квартиры/жилого дома (не земля,
+    гараж, нежилое, коммерция, управление МКД, аренда и т.п.)."""
     if not _RES_RE.search(text):
+        return False
+    if _NON_RESID_RE.search(text):
+        # слово "участок", "гараж" и т.п. в тексте лота — это НЕ жильё
         return False
     if _NON_SALE_RE.search(text):
         return False
@@ -85,6 +100,18 @@ def http_get_json(url: str, timeout: int = 40) -> Any:
     with urllib.request.urlopen(req, timeout=timeout, context=CTX) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     return json.loads(raw)
+
+
+def HTTP_GET(url: str, timeout: int = 40) -> str:
+    """GET-запрос, возвращает сырой текст (html/json)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "Chrome/120 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ru-RU,ru;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout, context=CTX) as resp:
+        return resp.read().decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -210,11 +237,41 @@ def _is_future_date(value: Optional[str], fmt: Optional[str] = None) -> bool:
 TENDERGURU_EXPORT = "https://www.tenderguru.ru/api2.3/export/torgi"
 
 
+def _extract_address(text: str, fallback: str = "") -> str:
+    """Достаёт адрес из названия/описания лота после слов 'адрес', 'адресу',
+    'расположен', 'местоположение' и т.п. Иначе возвращает fallback."""
+    if not text:
+        return fallback
+    pats = [
+        r"(?:по адресу|адрес:|адресу:|расположен(?:ная|ный|ное)?\s+по адресу)\s*:?\s*([А-ЯЁа-яё0-9.,\-\s/]+?)(?:\.\s|;|\s{2,}|$)",
+        r"местонахождение[:\.]?\s*:?\s*([А-ЯЁа-яё0-9.,\-\s/]+?)(?:\.\s|;|\s{2,}|$)",
+    ]
+    for p in pats:
+        m = re.search(p, text, re.IGNORECASE)
+        if m:
+            a = re.sub(r"\s+", " ", m.group(1)).strip(" .,;")
+            if len(a) > 5:
+                return a
+    # если кадастровый код есть, отдаём фрагмент вокруг него как ориентир
+    return fallback
+
+
 def collect_tenderguru(keywords: List[str] = None) -> List[Dict]:
-    """Собирает лоты по ключевым словам (Коломна, квартира и т.п.)."""
+    """Собирает лоты по ключевым словам. Больше разных формулировок = больше
+    охват, т.к. бесплатный API отдаёт до ~10 записей на запрос без пагинации."""
     keywords = keywords or [
+        # Коломна / городской округ — разные написания
+        "Коломна", "г. Коломна", "Коломенский",
+        # виды жилья + Коломна
         "квартира Коломна", "жилой дом Коломна", "жилое помещение Коломна",
-        "квартира 50:57", "квартира 50:34",
+        "комната Коломна", "дом Коломна", "доля квартира Коломна",
+        # кадастровые коды Коломенского округа (50:34, 50:57)
+        "50:34", "50:57", "50:34 квартира", "50:57 квартира",
+        # окрестные населённые пункты Коломенского го
+        "Черкизово Коломна", "Пески Коломна", "Зарудня Коломна",
+        "Непецино Коломна", "Радужный Коломна",
+        # покупка жилья на торгах
+        "продажа квартира", "торги квартира Московская",
     ]
     results: List[Dict] = []
     seen: set = set()
@@ -246,7 +303,7 @@ def collect_tenderguru(keywords: List[str] = None) -> List[Dict]:
                 "lot_number": num,
                 "notice_number": it.get("Number"),
                 "title": name,
-                "address": region,
+                "address": _extract_address(name, region) or (name if _COL_RE.search(name) else region),
                 "price": _to_num(it.get("Price") or it.get("price")),
                 "bidd_start": it.get("Date"),
                 "bidd_end": it.get("EndTime"),
@@ -258,17 +315,121 @@ def collect_tenderguru(keywords: List[str] = None) -> List[Dict]:
 
 
 # ---------------------------------------------------------------------------
+# Источник 3: tbankrot.ru (агрегатор банкротных торгов, много жилья по Коломне)
+# Поиск: https://tbankrot.ru/?search=<слова>. Карточка: /item?id=<id>.
+# Полная цена/срок иногда скрыты за регистрацией; берём то, что доступно.
+# ---------------------------------------------------------------------------
+TBANKROT_BASE = "https://tbankrot.ru"
+
+
+def _html_text(raw: str) -> str:
+    t = re.sub(r"<script.*?</script>", "", raw, flags=re.S)
+    t = re.sub(r"<style.*?</style>", "", t, flags=re.S)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = _html.unescape(t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def collect_tbankrot(queries: List[str] = None) -> List[Dict]:
+    """Собирает лоты жилья по Коломне с tbankrot.ru.
+
+    Лучший фильтр — кадастровые коды Коломенского округа (50:34, 50:57):
+    поиск по ним tbankrot отдаёт коломенское жильё. Слова 'Коломна квартира'
+    работают хуже (поиск OR по всей стране)."""
+    queries = queries or [
+        "50:57", "50:34",
+    ]
+    results: List[Dict] = []
+    seen: set = set()
+    for q in queries:
+        url = TBANKROT_BASE + "/?" + urllib.parse.urlencode({"search": q})
+        try:
+            html = HTTP_GET(url)
+        except Exception as e:
+            print(f"[tbankrot] search '{q}' error: {e}", file=sys.stderr)
+            continue
+        cards = re.split(r'class="tbk-lot lot_container', html)[1:]
+        for card in cards:
+            m = re.search(r'data-id="([0-9]+)"', card)
+            if not m:
+                continue
+            lid = m.group(1)
+            if lid in seen:
+                continue
+            # Название берём из tbk-lot__title (атрибут title), не из первой <a>
+            t = re.search(r'tbk-lot__title"><a[^>]*title="([^"]*)"', card)
+            title = _html.unescape(t.group(1)).strip() if t else ""
+            # Описание карточки содержит полный адрес/к-р
+            d = re.search(r'tbk-lot__desc[^>]*>(.*?)</div>', card, re.S)
+            desc = re.sub(r"<[^>]+>", " ", d.group(1)) if d else ""
+            desc = re.sub(r"\s+", " ", _html.unescape(desc)).strip()
+            # Решение по жилью/Коломне по названию И описанию
+            check = title + " " + desc
+            if not _is_kolomna(check):
+                continue
+            if not _is_residential_lot(check):
+                continue
+            seen.add(lid)
+            # Подробная карточка: адрес, цена, срок (могут быть скрыты)
+            detail = ""
+            try:
+                detail = HTTP_GET(f"{TBANKROT_BASE}/item?id={lid}")
+            except Exception as e:
+                print(f"[tbankrot] item {lid} error: {e}", file=sys.stderr)
+            txt = _html_text(detail) if detail else _html_text(card)
+            addr_m = re.search(r"Адрес[:\.]*\s*(.*?)\s*(?:\d{2,}|\bруб\b|₽|текущая|торг|куп|перейт|о проект|авториз|вход|$)", txt)
+            # Цена: ищем текущую/начальная цену; допускаем ₽ и "руб"
+            price_m = (
+                re.search(r"текущая\s+цена\s*:?\s*([\d.\s]+?)\s*(?:₽|руб)", txt)
+                or re.search(r"Начальная\s+цена[^\d]{0,25}([\d.\s]+?)\s*(?:₽|руб)", txt)
+                or re.search(r"([\d][\d\s.,]{3,}?)\s*(?:₽|руб)", txt)
+            )
+            end_m = re.search(r"(?:Окончание|Завершение|Дата окончания|Торги до)[:\.]?\s*([0-9]{2}\.[0-9]{2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})", txt)
+            addr = (_html.unescape(addr_m.group(1)).strip() if addr_m
+                    else (title if _is_kolomna(title) else desc))
+            # режем адрес на первом мусорном слове
+            for stop in ("Анализ", "Для просмотра", "Авторизац", "Войти", "О проекте",
+                         "текущая цена", "минимальная цена", "Шаг", "Задаток"):
+                idx = addr.find(stop)
+                if idx > 0:
+                    addr = addr[:idx].rstrip(" ,.;:,")
+                    break
+            addr = re.sub(r"\s+", " ", addr).strip()[:180]
+            results.append({
+                "id": "tb_" + lid,
+                "source": "tbankrot.ru",
+                "lot_number": lid,
+                "notice_number": lid,
+                "title": title or addr,
+                "address": addr,
+                "price": _to_num(price_m.group(1)) if price_m else None,
+                "bidd_start": None,
+                "bidd_end": (end_m.group(1) if end_m else None),
+                "category": "Банкротство / арестованное имущество",
+                "url": f"{TBANKROT_BASE}/item?id={lid}",
+            })
+        print(f"[tbankrot] query '{q}': {len(cards)} raw cards, kept {len([r for r in results if r['source']=='tbankrot.ru'])}")
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Сборка и сортировка
 # ---------------------------------------------------------------------------
-def collect_all(use_torgi: bool = True, use_tenderguru: bool = True,
-                active_only: bool = True) -> List[Dict]:
+def collect_all(use_torgi: bool = True, use_tenderguru: bool = False,
+                use_tbankrot: bool = True, active_only: bool = True) -> List[Dict]:
     """Собирает лоты из всех источников. active_only=True исключает лоты,
-    приём заявок по которым уже завершился."""
+    приём заявок по которым уже завершился.
+
+    По умолчанию: tbankrot (стабильный, ищем по кадастровым кодам) + torgi.
+    TenderGuru выключен по умолчанию: бесплатный API быстро отдаёт HTTP 429 и
+    нестабилен для ежедневной рассылки. Включается вручную при необходимости."""
     lots: List[Dict] = []
     if use_torgi:
         lots.extend(collect_torgi())
     if use_tenderguru:
         lots.extend(collect_tenderguru())
+    if use_tbankrot:
+        lots.extend(collect_tbankrot())
     # дедупликация по id
     uniq: Dict[str, Dict] = {}
     for l in lots:

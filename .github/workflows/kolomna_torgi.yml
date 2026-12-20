@@ -9,6 +9,8 @@ on:
 jobs:
   collect-send:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -35,3 +37,23 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python runner.py --config config.json
+
+      # Сохраняем state.json обратно в репозиторий, чтобы следующий запуск
+      # сравнивал с предыдущим и мог показать NEW / CHANGED.
+      - name: Commit state.json
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git diff --cached --quiet || git commit -m "chore: update state [skip ci]"
+          git push
+
+      # Диагностика точечных источников (ЦДТ, ЕФРСБ, ГИС Торги, Фабрикант, Сбер-А).
+      # Запускается только вручную, падение не мешает основной рассылке.
+      - name: Diagnostic poll (manual run only)
+        if: github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          CHECKO_API_KEY: ${{ secrets.CHECKO_API_KEY }}
+        run: python kolomna_torgi_bot_fixed.py
